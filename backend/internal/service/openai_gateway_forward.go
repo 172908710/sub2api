@@ -1805,7 +1805,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// Handle error response
 		if resp.StatusCode >= 400 {
 			respBody, errorBodyComplete := s.peekResponsesRejection(resp, account)
-			if metered, terminal := groupFailoverHTTPError(c, account, resp, respBody, errorBodyComplete); terminal {
+			if metered, terminal := s.groupFailoverHTTPError(c, account, resp, respBody, errorBodyComplete); terminal {
 				_, failure := s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 				return metered.httpResult(c, resp, body, reqStream, originalModel, upstreamModel, billingModel, startTime), failure
 			}

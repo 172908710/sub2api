@@ -83,6 +83,20 @@ func (u *chatGroupTransport) Do(req *http.Request, _ string, id int64, _ int) (*
 		status, body = 502, `{"error":{"message":"temporary upstream failure"}}` // the whole first group fails
 	case u.mode == "same_group_budget_exhausted" && id < 20:
 		status, body = 502, `{"error":{"message":"temporary upstream failure"}}` // five accounts, switch budget three
+	case (u.mode == "unclassified_400" || u.mode == "unclassified_400_single" || u.mode == "bridge_unclassified_400" || u.mode == "stream_unclassified_400" || u.mode == "unclassified_400_then_502") && id == 11, (u.mode == "unclassified_400" || u.mode == "unclassified_400_single" || u.mode == "bridge_unclassified_400" || u.mode == "stream_unclassified_400") && id == 12:
+		// No code/type and no client-error wording: an ambiguous rejection.
+		contentType, status, body = "application/json", 400, `{"error":{"message":"controlled upstream failure"}}`
+	case u.mode == "stream_relay_400_single" && id < 20:
+		// A relay-shaped rejection whose code and type only restate the status.
+		contentType, status, body = "application/json", 400, `{"error":{"code":"bad_response_status_code","message":"openai_error","type":"bad_response_status_code"}}`
+	case (u.mode == "generic_403" || u.mode == "generic_403_single" || u.mode == "bridge_generic_403") && id < 20:
+		// No access-state code: an ambiguous rejection, not a credential verdict.
+		contentType, status, body = "application/json", 403, `{"error":{"message":"controlled upstream failure"}}`
+	case u.mode == "unclassified_400_then_502" && id == 12:
+		// A2: after the ambiguous 400 the later recoverable 502 must not cross groups either.
+		contentType, status, body = "application/json", 502, `{"error":{"type":"server_error","message":"controlled upstream failure"}}`
+	case u.mode == "explicit_400_stops" && id < 20:
+		contentType, status, body = "application/json", 400, `{"error":{"type":"invalid_request_error","message":"invalid message"}}`
 	case u.mode == "metered", u.mode == "metered_priority":
 		status, body = 503, `{"error":{"message":"temporary failure"},"usage":{"input_tokens":7,"output_tokens":3}}`
 	case u.mode == "buffered_metered":
@@ -130,7 +144,19 @@ func TestChatGroupFailoverRealHandler(t *testing.T) {
 		// Group-first recovery: the other account of the same group is tried before another group,
 		// even when the failed account is pool mode and would allow a same-account retry.
 		{mode: "same_group_before_pool_retry", ids: []int64{11, 12}, attempts: 1, charged: 1, success: true, poolRetry: true},
-		{mode: "same_group_exhausted", ids: []int64{11, 12, 21}, attempts: 2, charged: 2, success: true},
+		{mode: "same_group_exhausted", ids: []int64{11, 12, 21}, attempts: 2, charged: 2, success: true}, // explicit recoverable 502: in-group first, then the next group
+		// Ambiguous upstream rejections (unclassified 400 / generic 403) never cross
+		// groups: the other account of the group is tried, then the request stops.
+		{mode: "unclassified_400", ids: []int64{11, 12}, attempts: 1},
+		{mode: "unclassified_400_single", ids: []int64{11}, attempts: 1, group1: 1},
+		{mode: "generic_403", ids: []int64{11, 12}, attempts: 1},
+		{mode: "generic_403_single", ids: []int64{11}, attempts: 1, group1: 1},
+		{mode: "unclassified_400_then_502", ids: []int64{11, 12}, attempts: 1}, // A2: the restriction outlives the first failure
+		{mode: "explicit_400_stops", ids: []int64{11}, attempts: 1},            // explicit client error: no rotation at all
+		{mode: "bridge_unclassified_400", ids: []int64{11, 12}, attempts: 1},
+		{mode: "bridge_generic_403", ids: []int64{11, 12}, attempts: 1},
+		{mode: "stream_unclassified_400", ids: []int64{11, 12}, attempts: 1},
+		{mode: "stream_relay_400_single", ids: []int64{11}, attempts: 1, group1: 1}, // relay-shaped 400 body, single account
 		{mode: "one_header_timeout", ids: []int64{11, 12}, attempts: 1, charged: 1, success: true},
 		{mode: "two_header_timeouts", ids: []int64{11, 12, 21}, attempts: 2, charged: 2, success: true},
 		{mode: "single_pool_account_switches", ids: []int64{11, 21}, attempts: 2, charged: 2, success: true, group1: 1, poolRetry: true}, // never re-send to the only account

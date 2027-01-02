@@ -87,9 +87,8 @@ func TestGroupFailoverProbeSkipsModelCooldown(t *testing.T) {
 	}
 }
 
-// Slow failures are never cut by the group logic itself. Every group may stay
-// silent past a minute; only a real upstream failure moves the request on, and
-// no extra header-timeout surcharge is recorded on the way.
+// No per-group timer: slow failures can still recover within the shared window.
+// Neither five slow groups nor twenty faster groups incur a timeout surcharge.
 func TestGroupFailoverSlowFailuresSwitchWithoutGroupTimer(t *testing.T) {
 	for _, groups := range []int{5, 20} {
 		t.Run(map[int]string{5: "five_groups", 20: "twenty_groups"}[groups], func(t *testing.T) {
@@ -106,22 +105,21 @@ func TestGroupFailoverSlowFailuresSwitchWithoutGroupTimer(t *testing.T) {
 				}
 				key := &APIKey{ID: 7, UserID: 8, User: &User{ID: 8}, GroupIDs: ids}
 				start := time.Now()
+				pause := 65 * time.Second
+				if groups == 20 {
+					pause = 29 * time.Second
+				}
 				for i, id := range ids {
 					key.GroupID, key.Group = &id, &Group{ID: id, Platform: PlatformOpenAI}
 					require.True(t, state.Activate(key, body, true))
 					state.Select(key)
 					require.Equal(t, i+1 < len(ids), state.HasAlternative(), "every remaining group is a real alternative")
 					require.Equal(t, i+1 < len(ids), state.SuppressHeartbeat(), "heartbeat waits only while another group could serve")
-					// The attempt outlives a minute of silence untouched.
 					req := httptest.NewRequest(http.MethodPost, "https://example.test/v1/responses", nil).WithContext(ctx)
 					req, guard := guardGroupFailoverAttempt(req)
-					if i+1 < len(ids) {
-						require.NotNil(t, guard, "group %d: an alternative keeps the attempt guarded", id)
-					} else {
-						require.Nil(t, guard, "the last group has nothing to guard")
-					}
+					require.NotNil(t, guard, "the final group shares the same silence budget")
 					require.NoError(t, req.Context().Err())
-					time.Sleep(65 * time.Second)
+					time.Sleep(pause)
 					require.NoError(t, req.Context().Err(), "group %d: silence alone must not cancel the attempt", id)
 					require.Equal(t, i+1 < len(ids), state.SuppressHeartbeat())
 					guard.close()
@@ -135,9 +133,89 @@ func TestGroupFailoverSlowFailuresSwitchWithoutGroupTimer(t *testing.T) {
 						require.False(t, state.SuppressHeartbeat(), "the last group keeps its normal heartbeat")
 					}
 				}
-				require.Equal(t, time.Duration(groups)*65*time.Second, time.Since(start))
+				require.Equal(t, time.Duration(groups)*pause, time.Since(start))
 				require.Zero(t, state.HeaderTimeoutRetries(), "no synthetic timeout surcharge was added")
 				require.NoError(t, parent.Err(), "the inbound request is never canceled by the group logic")
+			})
+		})
+	}
+}
+
+func TestGroupFailoverAbsoluteSilenceBudget(t *testing.T) {
+	for _, mode := range []string{"detached", "heartbeat_on_last_group", "waiting_for_slot", "usage", "semantic", "nonstream", "off", "closed", "client_cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				state := NewAPIKeyGroupFailover()
+				defer state.Close()
+				client, disconnect := context.WithCancel(context.Background())
+				defer disconnect()
+				ctx := WithAPIKeyGroupFailover(client, state)
+				ids := []int64{1, 2, 3}
+				if mode == "heartbeat_on_last_group" {
+					ids = ids[:2]
+				}
+				key := &APIKey{ID: 7, UserID: 8, User: &User{ID: 8}, GroupIDs: ids}
+				body := []byte(`{"model":"fixture","input":"hello","stream":true}`)
+				if mode == "nonstream" {
+					body = []byte(`{"model":"fixture","input":"hello"}`)
+				}
+				selectGroup := func(id int64) {
+					key.GroupID, key.Group = &id, &Group{ID: id, Platform: PlatformOpenAI}
+					require.Equal(t, mode != "off", state.ActivateForPath(ctx, key, body, mode != "off", "/v1/responses"))
+					if mode != "off" {
+						state.Select(key)
+					}
+				}
+				selectGroup(1)
+				time.Sleep(480 * time.Second)
+				if mode != "off" {
+					require.True(t, state.CapacityMiss(ctx))
+					require.Equal(t, body, state.Next(ctx))
+					selectGroup(2)
+				}
+				req := httptest.NewRequestWithContext(context.WithoutCancel(ctx), "POST", "/v1/responses", nil)
+				var guard *apiKeyGroupAttemptGuard
+				if mode != "waiting_for_slot" {
+					req, guard = guardGroupFailoverAttempt(req)
+					defer guard.close()
+				}
+				time.Sleep(119 * time.Second)
+				require.NoError(t, ctx.Err())
+				require.NoError(t, req.Context().Err())
+				switch mode {
+				case "heartbeat_on_last_group":
+					require.True(t, state.BeginHeartbeat())
+					state.OutputStarted()
+				case "usage":
+					state.observeProgress(&OpenAIUsage{InputTokens: 1}, false)
+				case "semantic":
+					state.observeProgress(nil, true)
+				case "closed":
+					state.Close()
+				case "client_cancel":
+					disconnect()
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				switch mode {
+				case "detached", "heartbeat_on_last_group", "waiting_for_slot":
+					require.Error(t, ctx.Err(), "all attempts share the original 600s")
+					require.NoError(t, client.Err())
+					if mode != "waiting_for_slot" {
+						require.Error(t, req.Context().Err())
+						require.Equal(t, context.Cause(ctx), context.Cause(req.Context()))
+					}
+					require.False(t, state.SuppressHeartbeat())
+					require.False(t, state.CapacityMiss(ctx))
+					require.Nil(t, state.Next(ctx))
+					require.Zero(t, state.HeaderTimeoutRetries())
+				case "client_cancel":
+					require.ErrorIs(t, context.Cause(req.Context()), context.Canceled)
+				default:
+					time.Sleep(30 * time.Minute)
+					require.NoError(t, ctx.Err(), "ineligible and progressing requests have no total runtime cap")
+					require.NoError(t, req.Context().Err())
+				}
 			})
 		})
 	}
@@ -271,6 +349,68 @@ func TestGroupFailoverCanceledParentNeverSubmits(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, transport.calls, "a departed client cannot cause another POST")
 	require.False(t, state.ForwardFailure(c.Request.Context()))
+}
+
+// The transport can remain active on nothing but keepalives. Neither a
+// metadata event nor a ping is enough to keep an eligible request alive.
+func TestGroupFailoverResponsesHeartbeatsAreNotProgress(t *testing.T) {
+	for _, mode := range []string{"native", "passthrough"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, c, _ := failoverWindowFixture(t)
+				ctx := c.Request.Context()
+				req, guard := guardGroupFailoverAttempt(c.Request.WithContext(context.WithoutCancel(ctx)))
+				require.NotNil(t, guard)
+				defer guard.close()
+				start := time.Now()
+				resp := scriptedStream(req, io.EOF,
+					scriptedChunk{time.Second, ": comment\n\n" + upstreamKeepaliveEvent},
+					scriptedChunk{time.Second, "event: ping\ndata: {\"type\":\"ping\"}\n\n"},
+					scriptedChunk{11 * time.Minute, "data: [DONE]\n\n"})
+				defer resp.Body.Close()
+				svc := newKeepaliveForwardService(0)
+				account := relayTestAccount(1, "https://example.test")
+				if mode == "native" {
+					_, _ = svc.handleStreamingResponse(ctx, resp, c, account, start, "fixture", "fixture")
+				} else {
+					_, _ = svc.handleStreamingResponsePassthrough(ctx, resp, c, account, start, "fixture", "fixture")
+				}
+				require.True(t, GroupFailoverSilenceExpired(ctx))
+				require.Equal(t, 10*time.Minute, time.Since(start))
+			})
+		})
+	}
+}
+
+// The ordinary first-output reader runs on the final group. Its buffering
+// must not hide metered metadata from the protocol reader until expiry.
+func TestGroupFailoverLastGroupReadAheadReleasesUsage(t *testing.T) {
+	for _, tc := range []struct{ path, payload string }{
+		{"/v1/responses", `{"type":"response.in_progress","response":{"usage":{"input_tokens":2}}}`},
+		{"/v1/chat/completions", `{"choices":[],"usage":{"prompt_tokens":2}}`},
+	} {
+		t.Run(strings.TrimPrefix(tc.path, "/v1/"), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				state, c, _ := failoverWindowFixture(t)
+				state.lastGroup = true
+				account := relayTestAccount(1, "https://example.test")
+				flow := enabledTestFailover()
+				flow.turn = &failoverTurn{account: account, site: "example.test"}
+				ctx := WithRequestFailover(c.Request.Context(), flow)
+				req, err := http.NewRequestWithContext(ctx, "POST", "https://example.test"+tc.path, strings.NewReader(`{"model":"fixture","stream":true}`))
+				require.NoError(t, err)
+				start := time.Now()
+				resp, err := sendWithFailover(req, account, func(req *http.Request) (*http.Response, error) {
+					return scriptedStream(req, nil, scriptedChunk{time.Second, "data: " + tc.payload + "\n\n"}), nil
+				})
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				require.Equal(t, time.Second, time.Since(start))
+				time.Sleep(11 * time.Minute)
+				require.NoError(t, ctx.Err(), "usage lifts the request-wide limit too")
+			})
+		})
+	}
 }
 
 func TestGroupFailoverProgressiveUsageBypassesTransportReadAhead(t *testing.T) {

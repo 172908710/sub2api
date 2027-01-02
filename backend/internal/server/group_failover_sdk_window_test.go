@@ -44,7 +44,7 @@ func hasSSEComment(body string) bool {
 }
 
 // Exercise actual TCP ingress/egress, auth, scheduler, Redis leases and billing.
-// Cross-group replay carries no timer of its own: a slow but healthy upstream
+// Within the request-wide silence window a slow but healthy upstream
 // is never cut over, and a group only yields to the next one after an explicit
 // upstream failure or an existing configured upstream timeout. While the first
 // group is silent and another group could still serve the request, the gateway

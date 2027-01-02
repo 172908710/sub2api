@@ -45,6 +45,33 @@ func TestGroupFailoverBodyEligibility(t *testing.T) {
 	}
 }
 
+func TestGroupFailoverFunctionDeclarations(t *testing.T) {
+	for _, tt := range []struct {
+		tool string
+		chat bool
+		want bool
+	}{
+		{`{"type":"function","name":"local","description":"ok","strict":true,"parameters":{"properties":{"id":{"type":"string"}}}}`, false, true},
+		{`{"type":"function","name":"local","id":"provider_id"}`, false, false},
+		{`{"type":"function","name":"local","output":"done"}`, false, false},
+		{`{"type":"function","name":"local","function":{}}`, false, false},
+		{`{"type":"function","function":{"name":"local","description":"ok","parameters":{},"strict":false}}`, true, true},
+		{`{"type":"function","function":{"name":"local","call_id":"x"}}`, true, false},
+		{`{"type":"function","function":{"name":"local"},"id":"x"}`, true, false},
+		{`{"type":"function","function":{"type":"web_search","name":"local"}}`, true, false},
+	} {
+		path, input := "/v1/responses", `"input":"hello"`
+		if tt.chat {
+			path, input = "/v1/chat/completions", `"messages":[{"role":"user","content":"hello"}]`
+		}
+		state := NewAPIKeyGroupFailover()
+		key := &APIKey{ID: 7, UserID: 8, User: &User{ID: 8}, GroupIDs: []int64{1, 2}}
+		body := []byte(`{"model":"fixture",` + input + `,"tools":[` + tt.tool + `]}`)
+		require.Equal(t, tt.want, state.ActivateForPath(t.Context(), key, body, true, path), tt.tool)
+		state.Close()
+	}
+}
+
 func TestGroupFailoverReplayMemoryLifetime(t *testing.T) {
 	const path = "/v1/responses"
 	id := int64(1)

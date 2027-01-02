@@ -9,16 +9,18 @@
 此实现扩展了 #1445 最初的发送前范围：**除本地无可用账号外，也允许尚未向客户端输出的上游失败请求跨组重放。** 不应把启用此功能描述为“发送前安全重试”。
 
 - **先换本组其他可用账号，再换组**。有合格的备选分组时，遇到可重试的上游 HTTP 4xx/5xx、流内失败、连接错误、EOF 或既有超时，先排除故障账号，按原有换号预算重新调度。例如 A1 报错、A2 正常，直接由 A2 完成；A 组只有 A1 可用且它失败，或 A 组已无可用账号、换号预算已耗尽，再试 B 组。不会为了池模式或换会话而先回打 A1。最后一个可路由组保留原有同号重试和换号兜底。服务层协议兼容处理仍可能先运行。
+- **未分类的上游 HTTP 400、通用 HTTP 403 只允许在当前组换号**。即使下一个账号又报 502、排队失败或无号可选，也不能把同一请求再发往其他组。明确的请求错误、策略禁止直接终止。原始上游状态和分类才是依据：通用 403 被网关转换成 502 后仍不跨组；真实可恢复的 502 仍可跨组。
 - 判断发生在网关处理失败时，不等日志入库。“使用记录 → 错误请求”可保留失败尝试，即使同一逻辑请求后来成功；历史错误不会重新执行。不能仅从最终 HTTP 状态或错误字符串推断上游失败。
 - 上游收到 POST 后，即使断线、超时或报错，也可能已处理请求或产生费用。跨组重试可能重复执行并产生额外上游费用；本地无 usage 记录不证明供应商未收费。
 - 现有已提交响应头超时的附加计费次数跨新鉴权尝试保留，不因切组清零。普通无用量错误不新增本地成功账单；有部分结果/用量时不跨组。
-- **没有固定分组数上限**。只在请求开始时已绑定且当前仍获授权、支持该模型和请求的 OpenAI 分组中选择，不回访旧组，不并行发送。候选耗尽、客户端取消或失去重放资格即停止跨组。容量探测只是快照，下一轮可能因权限或容量变化而无法选组。
-- **跨组不设倒计时**。慢本身不触发切换。已有的排队、首字、响应头、流空闲、上传和输出前总预算等限制继续生效，其中上传超时和输出前总预算耗尽不重放。未开启站点首字超时时，跨组不会替它设置超时。站点 `max_timeout_switches` 由整条请求共用，切组不重置。用完后不再因这条首字规则提前切换，明确的上游故障仍可恢复。该计数与已提交响应头超时的附加计费次数分开，单纯触发站点首字超时不新增此项费用。
+- **没有固定分组数上限**。只在请求开始时已绑定且当前仍获授权、支持该模型和请求的 OpenAI 分组中选择，不回访旧组，不并行发送。候选耗尽、客户端取消或失去重放资格即停止跨组。仅在同一逻辑请求内复用同模型、同组的补充容量探测结果。探测出错或超时视为未知，不据此断言是最后一组；下一轮仍重新检查权限和实际容量。
+- **不另设每组倒计时**。参与此功能的 OpenAI 流式请求从进入网关起共享 **600 秒**的静默上限，包括排队、换号、重新鉴权和最后一组。收到有效输出或用量即解除，心跳和排队元数据不算进展。到期终止，不换号、不换组，也不增加响应头超时附加计费次数。未提交响应时返回 HTTP 504；已发送 SSE 心跳时保留 HTTP 状态，通过 `response.failed`（Responses）或 `error`（Chat）报告 `group_failover_silence_timeout`。非流式请求不受此上限影响。
+- 真实故障不必等满 600 秒。已有的排队、首字、响应头、流空闲、上传和输出前总预算等限制仍可先行生效，其中上传超时和输出前总预算耗尽不重放。站点 `max_timeout_switches` 由整条请求共用，切组不重置。用完后不再因这条首字规则提前切换，明确的上游故障仍可恢复。该计数与已提交响应头超时的附加计费次数分开，单纯触发站点首字超时不新增此项费用。
 - 流式请求仍有备选组、无有效进展且可重放时，暂缓会提交响应的网关心跳。客户端或代理可能先断开，断开后不再发起新尝试。已有用量或有效输出、只剩最后一组或探测无其他可用组时，不再因跨组而暂缓心跳。
 
 ## 请求边界
 
-普通 HTTP POST：`/v1/responses`、`/responses`、`/backend-api/codex/responses`、`/v1/chat/completions`、`/chat/completions`，JSON 或 SSE。仅接受精确路径，无 query 或编码路径。请求必须能独立处理、为白名单内且无重复键的文本 JSON。允许明确的客户端会话标签、字符串 `prompt_cache_key` 和客户端 `function` 声明；标签只用于路由，不代表上游状态所有权。
+普通 HTTP POST：`/v1/responses`、`/responses`、`/backend-api/codex/responses`、`/v1/chat/completions`、`/chat/completions`，JSON 或 SSE。仅接受精确路径，无 query 或编码路径。请求必须能独立处理、为白名单内且无重复键的文本 JSON。允许明确的客户端会话标签、字符串 `prompt_cache_key` 和客户端 `function` 声明；标签只用于路由，不代表上游状态所有权。`function` 只接受 `name`、`description`、`parameters`、`strict` 声明字段。Responses 平铺在 `type: function` 旁，Chat 放在 `function` 子对象中。声明层出现额外的 ID、工具结果等字段时不参与跨组；`parameters` 内的自定义属性名不受这份白名单限制。
 
 **跨组重放不另设请求体大小上限。** 请求体大小由网关入口限制；超过入口上限仍按原规则拒绝。入口接受后，初次校验从共享请求体内存预算中为解码与副本额外申请正文大小的 4 倍，校验后跨尝试只保留一份原文。Responses 正文未变化时复用校验结果；正文被改写时，重新申请解码空间并复验。重放预算不足时不启用跨组，保留原有组内处理。JSON 结构校验与模型上下文限制不变。
 
@@ -75,7 +77,7 @@ pnpm run build
 
 `TestGroupFailoverLiveHTTPAcceptance` 使用真实 TCP 客户端、`ProvideHTTPServer`、鉴权/handler/scheduler、production HTTP transport 与本地受控上游；concurrency/RPM repository 经 go-redis 与 miniredis 执行协议和 Lua。所有槽位上限为 1，检查尝试间/完成后归零、SSE 片段先于上游完成到达客户端、最终组 usage/计费命令及无恢复 panic。包括开关、HTTP 错误、连接关闭、响应头超时、全组耗尽、托管工具/续接不合格、原文重放等场景。`TestChatGroupFailoverRealHandler` 在进程内使用替身上游覆盖 Chat 直连与 Responses 桥接。
 
-`same_group_second_account_recovers` 和 `same_group_before_pool_retry` 覆盖组内恢复；`only_eligible_account_then_next_group` 和 `single_pool_account_switches` 覆盖只有一个可用账号；`two_header_timeouts_before_next_group` 核对两次已提交的响应头超时计费。`TestGroupFailoverSlowFailuresSwitchWithoutGroupTimer` 使用虚拟时间令每组等待 65 秒才失败。`TestGroupFailoverPythonSDKLiveHTTP` 覆盖真实 HTTP 慢成功、慢失败、客户端取消与末组心跳；设置 `SUB2API_TEST_PYTHON` 指向已安装 `openai` 的 Python 才会执行真实 SDK 子例。
+`same_group_second_account_recovers` 和 `same_group_before_pool_retry` 覆盖组内恢复；`only_eligible_account_then_next_group` 和 `single_pool_account_switches` 覆盖只有一个可用账号；`two_header_timeouts_before_next_group` 核对两次已提交的响应头超时计费。`TestGroupFailoverSlowFailuresSwitchWithoutGroupTimer` 使用虚拟时间覆盖 5 组各 65 秒、20 组各 29 秒后失败。`TestGroupFailoverAbsoluteSilenceBudget`、`TestGroupFailoverHTTPSilenceDeadline` 核对切组后仍在第 600 秒终止，区分排队、断开、心跳和有效进展。`TestGroupFailoverPythonSDKLiveHTTP` 覆盖真实 HTTP 慢成功、慢失败、客户端取消与末组心跳；设置 `SUB2API_TEST_PYTHON` 指向已安装 `openai` 的 Python 才会执行真实 SDK 子例。
 
 `above_former_replay_limit` 和 `stream_above_former_limit` 验证超过旧阈值的 Responses 与 Chat 请求首组 502 后，第二组收到完整输入。`above_ingress_limit` 验证入口超限时返回 413 且不访问上游；`insufficient_replay_memory` 验证剩余预算不足时仅在组内恢复。
 

@@ -396,6 +396,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
 	group := activeChatGroupFailover(c, account)
+	watchProgress := group != nil
 	if group != nil {
 		defer func() { markChatGroupStagedResult(result, resultErr) }()
 	}
@@ -527,9 +528,12 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				if u := extractCCStreamUsage(payload); u != nil && chatGroupUsageUpdate(group, &usage, u) {
 					usage = *u
 				}
-				stop := chatGroupRawChunk(group, &usage, payload, !clientOutputStarted)
-				if terminal.sawFinishReason && !completed {
-					completed = stop
+				if watchProgress && chatGroupRawProgress(&usage, payload) {
+					group.observeProgress(&usage, true)
+					watchProgress = false
+				}
+				if group != nil && terminal.sawFinishReason && !completed {
+					completed = gjson.Valid(payload) && gjson.Get(payload, "choices.0.finish_reason").String() == "stop"
 				}
 				if firstTokenMs == nil {
 					var chunk apicompat.ChatCompletionsChunk

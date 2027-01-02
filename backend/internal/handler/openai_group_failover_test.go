@@ -212,8 +212,11 @@ func TestOpenAIGroupFailoverUpstreamErrors(t *testing.T) {
 			c, rec := groupFailoverContext(t, state, 3132, `{"model":"gpt-5.1","input":"hello","stream":false}`, true)
 			h.Responses(c)
 			require.Len(t, u.calls, 1)
-			require.True(t, state.CertifiedMiss(), rec.Body.String())
-			require.NotNil(t, state.Next(context.Background()))
+			// The fixture supplies no account-specific reason. Neither an
+			// unexplained 400 nor a sanitized 403 can authorize another group.
+			cross := status != http.StatusBadRequest && status != http.StatusForbidden
+			require.Equal(t, cross, state.CertifiedMiss(), rec.Body.String())
+			require.Equal(t, cross, state.Next(context.Background()) != nil)
 		})
 	}
 	for _, tc := range []struct {
@@ -253,7 +256,7 @@ func TestOpenAIGroupFailoverPrefersOtherAccountsInGroup(t *testing.T) {
 		{"other_account_before_pool_retry", 3, true, true, false, true, []int64{9911, 9912}, false},
 		{"only_available_pool_account", 3, false, true, false, true, []int64{9911}, true},
 		{"held_error_recovers", 3, true, false, false, true, []int64{9911, 9912}, false},
-		{"held_error_exhausted", 3, false, false, false, true, []int64{9911, 9912}, true},
+		{"held_error_exhausted", 3, false, false, false, true, []int64{9911, 9912}, false},
 		{"last_group_recovers", 3, true, false, false, true, []int64{9911, 9912}, false},
 		{"same_account_recovers", 3, false, true, false, true, []int64{9911, 9911}, false},
 		{"later_local_error_not_certified", 3, false, false, false, true, []int64{9911, 9912}, false},
@@ -330,6 +333,9 @@ func TestOpenAIGroupFailoverPrefersOtherAccountsInGroup(t *testing.T) {
 			require.Equal(t, tc.cross, state.CertifiedMiss(), rec.Body.String())
 			require.EqualValues(t, len(tc.want), atomic.LoadInt32(&cache.releaseAccountCalled))
 			require.EqualValues(t, 1, atomic.LoadInt32(&cache.releaseUserCalled))
+			if tc.name == "held_error_exhausted" {
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+			}
 			if !tc.cross && (tc.recoverSecond || tc.name == "same_account_recovers") {
 				require.Equal(t, 200, rec.Code, rec.Body.String())
 			}

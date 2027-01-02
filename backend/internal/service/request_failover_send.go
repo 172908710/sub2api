@@ -216,7 +216,8 @@ func sendUntilFirstOutput(req *http.Request, state *RequestFailover, turn *failo
 	if limit <= 0 {
 		return send(req)
 	}
-	if group := APIKeyGroupFailoverFromContext(parent); group.SuppressHeartbeat() {
+	group := APIKeyGroupFailoverFromContext(parent)
+	if group.SuppressHeartbeat() {
 		return group.sendUntilProgress(req, request, limit, send)
 	}
 
@@ -249,6 +250,9 @@ func sendUntilFirstOutput(req *http.Request, state *RequestFailover, turn *failo
 	// others forward the opening event at once, after which nothing can be done.
 	relayRestarts := request.protocol == failoverProtocolResponses
 	stream := &firstOutputBody{source: resp.Body, cancel: cancel, keepOpening: relayRestarts}
+	if group.watchingSilence() {
+		stream.group = group
+	}
 	if resp.StatusCode < http.StatusBadRequest && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		stopPing := state.pinger.start()
 		stream.waitForOutput()
@@ -266,6 +270,7 @@ func sendUntilFirstOutput(req *http.Request, state *RequestFailover, turn *failo
 // firstOutputBody reads ahead until the first real output and then replays what
 // it read.
 type firstOutputBody struct {
+	group  *APIKeyGroupFailover // only an eligible final group still uses read-ahead
 	source io.ReadCloser
 	cancel context.CancelFunc
 	held   []byte
@@ -313,6 +318,14 @@ func (b *firstOutputBody) inspect(line []byte) {
 			return
 		}
 		b.started = streamEventHasOutput(value)
+		// A metered opening must reach the protocol reader before a site
+		// timeout can hide it and authorize another account.
+		if !b.started && b.group != nil {
+			if usage, ok := extractOpenAIUsageFromJSONBytes(value); ok && mediaStreamHasUsage(&usage) {
+				b.group.observeProgress(&usage, false)
+				b.started = true
+			}
+		}
 		// An error instead of an answer: without the opening events the relay can
 		// still tell that the customer has received nothing.
 		if b.started && !b.keepOpening && isStreamErrorEvent(value) {
@@ -361,13 +374,16 @@ func streamEventHasOutput(data []byte) bool {
 	// Chat completions often open with a chunk that carries only the role.
 	output := false
 	choices.ForEach(func(_, choice gjson.Result) bool {
-		output = choice.Get("finish_reason").String() != ""
-		choice.Get("delta").ForEach(func(field, value gjson.Result) bool {
-			if field.String() != "role" && value.Type != gjson.Null && value.String() != "" && value.Raw != "[]" && value.Raw != "{}" {
-				output = true
-			}
-			return !output
-		})
+		output = choice.Get("finish_reason").String() != "" || chatDeltaHasOutput(choice.Get("delta"))
+		return !output
+	})
+	return output
+}
+
+func chatDeltaHasOutput(delta gjson.Result) bool {
+	output := false
+	delta.ForEach(func(field, value gjson.Result) bool {
+		output = field.String() != "role" && value.Type != gjson.Null && value.String() != "" && value.Raw != "[]" && value.Raw != "{}"
 		return !output
 	})
 	return output

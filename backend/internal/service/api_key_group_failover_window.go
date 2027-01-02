@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -10,21 +11,113 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const groupFailoverSilenceLimit = 10 * time.Minute
+
+// This is terminal, not another billable response-header timeout or a signal
+// to try the next account. Preserve cancellation semantics in transport loops.
+var errGroupFailoverSilence = fmt.Errorf("group failover silence limit reached: %w", context.Canceled)
+
+func GroupFailoverSilenceExpired(ctx context.Context) bool {
+	return ctx.Err() != nil && context.Cause(ctx) == errGroupFailoverSilence
+}
+
+// CommitGroupResponse serializes the first wire commitment with expiry. Gin's
+// staged status can differ, notably when cancellation triggers a queue error.
+func (s *APIKeyGroupFailover) CommitGroupResponse(status int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.parent != nil && GroupFailoverSilenceExpired(s.parent) {
+		return false
+	}
+	s.output = true
+	s.streamCommitted = status == http.StatusOK
+	if !s.streamCommitted {
+		s.stopSilenceLocked()
+	}
+	return true
+}
+
+// GroupSilenceWireStatus returns zero unless the logical request timed out.
+func GroupSilenceWireStatus(ctx context.Context) int {
+	s := APIKeyGroupFailoverFromContext(ctx)
+	if s == nil || ctx.Err() == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.parent == nil || !GroupFailoverSilenceExpired(s.parent) {
+		return 0
+	}
+	if s.streamCommitted {
+		return http.StatusOK
+	}
+	return http.StatusGatewayTimeout
+}
+
 func WithAPIKeyGroupFailover(ctx context.Context, state *APIKeyGroupFailover) context.Context {
 	if state != nil {
 		state.mu.Lock()
 		if state.parent == nil {
+			ctx, state.cancel = context.WithCancelCause(ctx)
 			state.parent = ctx
+			state.silenceDeadline = time.Now().Add(groupFailoverSilenceLimit)
+			state.armSilenceLocked()
 		}
 		state.mu.Unlock()
 	}
 	return context.WithValue(ctx, apiKeyGroupFailoverContextKey{}, state)
 }
 
+// Only the outer HTTP coordinator owns this context. Close alone can run in
+// the middle of a healthy request when its route is ineligible for replay.
+func (s *APIKeyGroupFailover) Finish() {
+	s.Close()
+	if s.cancel != nil {
+		s.cancel(nil)
+	}
+}
+
+// Time starts at ingress. Arm once the first eligible OpenAI stream is selected;
+// admission, account queues, reauthorization and the last group share the clock.
+func (s *APIKeyGroupFailover) armSilenceLocked() {
+	if s.parent == nil || !s.streaming || s.groupID == 0 || s.closed || s.progress || s.silenceTimer != nil {
+		return
+	}
+	remaining := time.Until(s.silenceDeadline)
+	if remaining <= 0 {
+		s.cancel(errGroupFailoverSilence)
+		return
+	}
+	s.silenceTimer = time.AfterFunc(remaining, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// A heartbeat commits HTTP headers but is not a model response.
+		if s.silenceTimer != nil && !s.closed && !s.progress {
+			s.cancel(errGroupFailoverSilence)
+		}
+	})
+}
+
+func (s *APIKeyGroupFailover) watchingSilence() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.silenceTimer != nil
+}
+
+func (s *APIKeyGroupFailover) stopSilenceLocked() {
+	if s.silenceTimer != nil {
+		s.silenceTimer.Stop()
+		s.silenceTimer = nil
+	}
+}
+
 // Only an actual failure can move the request. While another group is still
 // possible, a heartbeat would commit the response and prevent that recovery.
 func (s *APIKeyGroupFailover) suppressHeartbeatLocked() bool {
-	return s.streaming && s.replayableLocked() && s.hasAlternativeLocked()
+	return s.streaming && !s.groupOnly && s.replayableLocked() && s.hasAlternativeLocked()
 }
 
 func (s *APIKeyGroupFailover) SuppressHeartbeat() bool {
@@ -44,7 +137,7 @@ func (s *APIKeyGroupFailover) BeginHeartbeat() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.suppressHeartbeatLocked() {
+	if s.suppressHeartbeatLocked() || (s.parent != nil && s.parent.Err() != nil) {
 		return false
 	}
 	s.output = true
@@ -61,12 +154,22 @@ func (s *APIKeyGroupFailover) groupStream() bool {
 	return s.streaming && s.groupID != 0
 }
 
+// Some compatible relays send a typed ping instead of an SSE comment. Like
+// keepalive, it must not release staged headers or disarm the silence guard.
+func groupStreamStartsOutput(ctx context.Context, data, kind string) bool {
+	if kind == "ping" && APIKeyGroupFailoverFromContext(ctx).watchingSilence() {
+		return false
+	}
+	return openAIStreamDataStartsClientOutput(data, kind)
+}
+
 func (s *APIKeyGroupFailover) observeProgress(usage *OpenAIUsage, semantic bool) {
 	if s == nil || (!semantic && !mediaStreamHasUsage(usage)) {
 		return
 	}
 	s.mu.Lock()
 	s.progress = true
+	s.stopSilenceLocked()
 	s.mu.Unlock()
 }
 
@@ -77,8 +180,8 @@ type apiKeyGroupAttemptGuard struct {
 }
 
 // Native streaming transports detach to drain usage after a disconnect. Until
-// progress, propagate the original client's cancellation without imposing a
-// group deadline. A client who already left must not trigger another send.
+// progress, propagate cancellation and the request-wide silence limit even on
+// the final group. A client who already left must not trigger another send.
 func guardGroupFailoverAttempt(req *http.Request) (*http.Request, *apiKeyGroupAttemptGuard) {
 	s := APIKeyGroupFailoverFromContext(req.Context())
 	if s == nil {
@@ -87,14 +190,14 @@ func guardGroupFailoverAttempt(req *http.Request) (*http.Request, *apiKeyGroupAt
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	parent := s.parent
-	if parent == nil || !s.streaming || !s.active || s.closed || s.output || s.progress || s.groupID == 0 || !s.hasAlternativeLocked() {
+	if parent == nil || !s.streaming || !s.active || s.closed || s.progress || s.groupID == 0 {
 		return req, nil
 	}
 	ctx, cancel := context.WithCancelCause(req.Context())
 	stop := context.AfterFunc(parent, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if !s.closed && !s.output && !s.progress {
+		if GroupFailoverSilenceExpired(parent) || (!s.closed && !s.progress) {
 			cancel(context.Cause(parent))
 		}
 	})

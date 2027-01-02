@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -32,6 +31,7 @@ type APIKeyGroupFailover struct {
 	configured                   map[int64]bool
 	path                         string
 	lastGroup, progress          bool
+	groupOnly                    bool // never cleared by another account's failure
 	upstreamAttempted            bool
 	active, closed, output, miss bool
 	userRPMCounted               bool
@@ -41,7 +41,21 @@ type APIKeyGroupFailover struct {
 	affinity                     *groupFailoverAffinity
 	streaming                    bool
 	parent                       context.Context
+	cancel                       context.CancelCauseFunc
+	silenceDeadline              time.Time
+	silenceTimer                 *time.Timer
+	streamCommitted              bool // actual wire commitment, not a staged Gin write
 	httpBudget                   *openAIHTTPBudget
+	// Supplementary capacity hints, never admission or account selection.
+	// A failed probe keeps an alternative possible for this request.
+	alternativeProbes map[int64]apiKeyGroupAlternativeProbe
+}
+
+type apiKeyGroupAlternativeProbe struct {
+	model string
+	// alternative is also true for an inconclusive probe: unknown capacity
+	// keeps the alternative possible, never "unavailable".
+	alternative bool
 }
 
 func NewAPIKeyGroupFailover() *APIKeyGroupFailover {
@@ -158,22 +172,46 @@ func (s *APIKeyGroupFailover) checkAlternatives(ctx context.Context, router APIK
 		if group.ID == selected || group.Platform != PlatformOpenAI || s.Excludes(group.ID) {
 			continue
 		}
-		if candidate.probed {
-			if candidate.availability.Available {
+		// Selection probes always supersede an older hint, including errors:
+		// unknown capacity must not suppress a later group attempt.
+		alternative := candidate.probeFailed || candidate.availability.Available
+		if !candidate.probed {
+			if cached, ok := s.cachedAlternative(group.ID, model); ok {
+				if cached {
+					return
+				}
+				continue
+			}
+			if probeCtx.Err() != nil {
 				return
 			}
-			continue
+			availability, err := router.ProbeAPIKeyGroup(probeCtx, group, model, "token")
+			alternative = err != nil || probeCtx.Err() != nil || availability.Available
 		}
-		if probeCtx.Err() != nil {
-			return // Unknown; a fresh attempt will re-evaluate capacity.
-		}
-		if a, err := router.ProbeAPIKeyGroup(probeCtx, group, model, "token"); err == nil && a.Available {
+		s.rememberAlternative(group.ID, model, alternative)
+		if alternative {
 			return
 		}
 	}
 	s.mu.Lock()
 	s.lastGroup = true
 	s.mu.Unlock()
+}
+
+func (s *APIKeyGroupFailover) cachedAlternative(groupID int64, model string) (bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	probe, ok := s.alternativeProbes[groupID]
+	return probe.alternative, ok && probe.model == model
+}
+
+func (s *APIKeyGroupFailover) rememberAlternative(groupID int64, model string, alternative bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.alternativeProbes == nil {
+		s.alternativeProbes = make(map[int64]apiKeyGroupAlternativeProbe)
+	}
+	s.alternativeProbes[groupID] = apiKeyGroupAlternativeProbe{model: model, alternative: alternative}
 }
 
 // HasAlternative keeps the existing account retry path on the last routable
@@ -204,9 +242,11 @@ func (s *APIKeyGroupFailover) Select(key *APIKey) {
 	defer s.mu.Unlock()
 	if key == nil || key.Group == nil || key.Group.Platform != PlatformOpenAI || key.GroupID == nil || !s.configured[*key.GroupID] || s.visited[*key.GroupID] {
 		s.closed = true
+		s.stopSilenceLocked()
 		return
 	}
 	s.groupID = *key.GroupID
+	s.armSilenceLocked()
 }
 
 // Close permanently ends eligibility on policy rejection, cancellation,
@@ -218,6 +258,7 @@ func (s *APIKeyGroupFailover) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
+	s.stopSilenceLocked()
 	if s.releaseBody != nil {
 		s.releaseBody()
 		s.body, s.releaseBody = nil, nil
@@ -232,6 +273,14 @@ func (s *APIKeyGroupFailover) OutputStarted() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.output = true
+}
+
+// restrictToGroup preserves account recovery, but a later selection miss or
+// transport error must never turn an ambiguous rejection into cross-group replay.
+func (s *APIKeyGroupFailover) restrictToGroup() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.groupOnly = true
 }
 
 // CapacityMiss certifies a real local account-selection capacity failure.
@@ -321,7 +370,7 @@ func (s *APIKeyGroupFailover) certifyFailure(ctx context.Context, forward bool) 
 	timeouts := RequestFailoverFromContext(ctx).firstOutputTimeoutCount()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.replayableLocked() {
+	if s.groupOnly || !s.replayableLocked() {
 		return false
 	}
 	if (forward && !s.upstreamObserved) || (!forward && s.upstreamAttempted) {
@@ -350,7 +399,7 @@ func (s *APIKeyGroupFailover) Next(ctx context.Context) []byte {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.miss || s.closed || s.output || s.progress || s.lastGroup || len(s.visited) >= len(s.configured) || (s.parent != nil && s.parent.Err() != nil) {
+	if !s.miss || s.closed || s.output || s.progress || s.groupOnly || s.lastGroup || len(s.visited) >= len(s.configured) || (s.parent != nil && s.parent.Err() != nil) {
 		return nil
 	}
 	s.miss, s.active, s.groupID = false, false, 0
@@ -430,257 +479,4 @@ func SafeGroupFailoverHeaders(h http.Header, forwardTimeoutHeaders ...bool) bool
 		}
 	}
 	return h.Get("Content-Encoding") == ""
-}
-
-// SafeResponsesBody reuses the validated ingress copy unless the handler has
-// rebuilt the request. Charge another decode only for a changed body.
-func (s *APIKeyGroupFailover) SafeResponsesBody(ctx context.Context, body []byte) bool {
-	s.mu.Lock()
-	unchanged := bytes.Equal(s.body, body)
-	s.mu.Unlock()
-	if unchanged {
-		return true
-	}
-	memory, release := pkghttputil.WithRequestBodyMemoryScope(ctx)
-	defer release()
-	return ctx.Err() == nil && pkghttputil.ReserveRequestBodyMemory(memory, 3*int64(len(body))) == nil && SafeGroupFailoverBody(body)
-}
-
-func SafeGroupFailoverBody(body []byte) bool {
-	return safeGroupFailoverBody(body, "/v1/responses")
-}
-
-func safeGroupFailoverBody(body []byte, path string) bool {
-	chat := path == "/v1/chat/completions" || path == "/chat/completions"
-	if !chat && path != "/v1/responses" && path != "/responses" && path != "/backend-api/codex/responses" {
-		return false
-	}
-	// Reject duplicates recursively; map decoding alone disagrees with gjson's
-	// first-value semantics and could hide an owner-bound field.
-	d := json.NewDecoder(bytes.NewReader(body))
-	d.UseNumber()
-	budget := 1 << 16 // bound JSON complexity independently of request size
-	v, ok := uniqueJSONValue(d, 0, &budget)
-	if !ok {
-		return false
-	}
-	if _, err := d.Token(); err != io.EOF {
-		return false
-	}
-	obj, ok := v.(map[string]any)
-	if !ok {
-		return false
-	}
-	model, ok := obj["model"].(string)
-	if !ok || strings.TrimSpace(model) == "" || isOpenAIImageGenerationModel(model) {
-		return false
-	}
-	for k, v := range obj {
-		switch k {
-		case "model", "instructions", "prompt_cache_key", "user", "safety_identifier":
-			if _, ok := v.(string); !ok {
-				return false
-			}
-		case "input", "messages":
-			if (k == "messages") != chat || !safeTextInput(v, chat) {
-				return false
-			}
-		case "stream", "parallel_tool_calls":
-			if _, ok := v.(bool); !ok {
-				return false
-			}
-		case "store", "background":
-			if v != false {
-				return false
-			}
-		case "temperature", "top_p", "max_output_tokens":
-			if _, ok := v.(json.Number); !ok {
-				return false
-			}
-		case "max_tokens", "max_completion_tokens", "frequency_penalty", "presence_penalty", "seed":
-			if _, ok := v.(json.Number); !chat || !ok {
-				return false
-			}
-		case "stream_options":
-			options, ok := v.(map[string]any)
-			if !ok {
-				return false
-			}
-			for name, value := range options {
-				if _, valid := value.(bool); !valid || (name != "include_usage" && name != "include_obfuscation") {
-					return false
-				}
-			}
-		case "tools":
-			// Only client-side function declarations. No hosted execution,
-			// tool results, provider IDs, media, or opaque conversation state.
-			tools, ok := v.([]any)
-			if !ok {
-				return false
-			}
-			for _, item := range tools {
-				tool, ok := item.(map[string]any)
-				if !ok || tool["type"] != "function" {
-					return false
-				}
-				if chat {
-					tool, ok = tool["function"].(map[string]any)
-					if !ok {
-						return false
-					}
-				}
-				if name, ok := tool["name"].(string); !ok || name == "" {
-					return false
-				}
-			}
-		case "tool_choice":
-			if v != "auto" && v != "none" && v != "required" {
-				return false
-			}
-		case "text":
-			text, ok := v.(map[string]any)
-			if !ok || chat {
-				return false
-			}
-			for k, val := range text {
-				if k == "format" && safeGroupTextFormat(val) {
-					continue
-				}
-				if _, ok := val.(string); k != "verbosity" || !ok {
-					return false
-				}
-			}
-		case "response_format":
-			if !chat || !safeGroupTextFormat(v) {
-				return false
-			}
-		case "reasoning_effort", "service_tier":
-			if _, ok := v.(string); !ok {
-				return false
-			}
-		case "truncation":
-			if v != "disabled" {
-				return false
-			}
-		case "reasoning":
-			m, ok := v.(map[string]any)
-			if !ok {
-				return false
-			}
-			for k, val := range m {
-				if k != "effort" && k != "summary" {
-					return false
-				}
-				if _, ok := val.(string); !ok {
-					return false
-				}
-			}
-		default:
-			return false
-		}
-	}
-	if chat {
-		return obj["messages"] != nil
-	}
-	return obj["input"] != nil
-}
-
-func safeGroupTextFormat(v any) bool {
-	format, ok := v.(map[string]any)
-	return ok && (format["type"] == "text" || format["type"] == "json_object" || format["type"] == "json_schema")
-}
-
-func safeTextInput(v any, chat bool) bool {
-	if _, ok := v.(string); ok {
-		return !chat
-	}
-	items, ok := v.([]any)
-	if !ok || len(items) == 0 {
-		return false
-	}
-	for _, item := range items {
-		m, ok := item.(map[string]any)
-		if !ok {
-			return false
-		}
-		for k := range m {
-			if k != "role" && k != "content" && k != "type" {
-				return false
-			}
-		}
-		if t, exists := m["type"]; exists && t != "message" {
-			return false
-		}
-		switch m["role"] {
-		case "user", "assistant", "system", "developer":
-		default:
-			return false
-		}
-		if _, ok := m["content"].(string); ok {
-			continue
-		}
-		parts, ok := m["content"].([]any)
-		if !ok || len(parts) == 0 {
-			return false
-		}
-		for _, part := range parts {
-			p, ok := part.(map[string]any)
-			if !ok || len(p) != 2 || (chat && p["type"] != "text") || (!chat && p["type"] != "input_text" && p["type"] != "output_text") {
-				return false
-			}
-			if _, ok := p["text"].(string); !ok {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func uniqueJSONValue(d *json.Decoder, depth int, budget *int) (any, bool) {
-	*budget--
-	if *budget < 0 || depth > 32 {
-		return nil, false
-	}
-	token, err := d.Token()
-	if err != nil {
-		return nil, false
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return token, true
-	}
-	switch delim {
-	case '{':
-		obj := map[string]any{}
-		for d.More() {
-			t, err := d.Token()
-			key, ok := t.(string)
-			if err != nil || !ok {
-				return nil, false
-			}
-			if _, exists := obj[key]; exists {
-				return nil, false
-			}
-			value, ok := uniqueJSONValue(d, depth+1, budget)
-			if !ok {
-				return nil, false
-			}
-			obj[key] = value
-		}
-		t, err := d.Token()
-		return obj, err == nil && t == json.Delim('}')
-	case '[':
-		var list []any
-		for d.More() {
-			value, ok := uniqueJSONValue(d, depth+1, budget)
-			if !ok {
-				return nil, false
-			}
-			list = append(list, value)
-		}
-		t, err := d.Token()
-		return list, err == nil && t == json.Delim(']')
-	default:
-		return nil, false
-	}
 }

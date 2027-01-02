@@ -179,6 +179,9 @@ type apiKeyGroupCandidate struct {
 	rate         float64
 	availability APIKeyGroupAvailability
 	probed       bool
+	// probeFailed marks an erroring or timed-out probe: unknown capacity,
+	// never an unavailable group.
+	probeFailed bool
 }
 
 // ModelListingGroups checks only read entitlements. It never selects a billing
@@ -376,7 +379,7 @@ func (s *APIKeyService) SelectRequestGroup(ctx context.Context, key *APIKey, mod
 			model = models[0]
 		}
 		availability, err := s.groupRouter.ProbeAPIKeyGroup(ctx, candidate.key.Group, model, kind)
-		candidate.probed, candidate.availability = true, availability
+		candidate.probed, candidate.probeFailed, candidate.availability = true, err != nil, availability
 		if err != nil {
 			lastErr = err
 			continue

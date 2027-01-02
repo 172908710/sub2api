@@ -24,6 +24,7 @@ func chatGroupFixture(t *testing.T, stream bool) (*APIKeyGroupFailover, *gin.Con
 	t.Helper()
 	const path = "/v1/chat/completions"
 	state := NewAPIKeyGroupFailover()
+	t.Cleanup(state.Finish)
 	id := int64(1)
 	key := &APIKey{ID: 7, UserID: 8, User: &User{ID: 8}, GroupID: &id, GroupIDs: []int64{1, 2}, Group: &Group{ID: 1, Platform: PlatformOpenAI}}
 	body := fmt.Sprintf(`{"model":"gpt-5.1","messages":[{"role":"user","content":"hello"}],"stream":%t}`, stream)
@@ -251,9 +252,60 @@ func TestChatGroupFailoverSiteTimeoutRespectsProgress(t *testing.T) {
 	})
 }
 
-// The site's own RequestFailover first-output limit is the only silence timer:
-// the group logic never cuts a slow attempt on its own. With group failover
-// active, the normal 30 s (high effort 120 s) limit still fires as a
+// An SSE comment may already have committed the last group's headers when the
+// reader starts. It must not hide subsequent progress or count as progress itself.
+func TestChatGroupFailoverSilenceAfterHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		raw, progress bool
+	}{
+		{"raw_content", `{"choices":[{"delta":{"content":"ok"}}]}`, true, true},
+		{"raw_usage", `{"choices":[],"usage":{"prompt_tokens":3}}`, true, true},
+		{"raw_role_only", `{"choices":[{"delta":{"role":"assistant"}}]}`, true, false},
+		{"raw_after_role", "{\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: " + `{"choices":[{"delta":{"content":"ok"}}]}`, true, true},
+		{"raw_tool", `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call"}]}}]}`, true, true},
+		{"bridge_delta", `{"type":"response.output_text.delta","delta":"ok"}`, false, true},
+		{"bridge_metadata", `{"type":"response.created"}`, false, false},
+		{"bridge_ping", `{"type":"ping"}`, false, false},
+		{"bridge_keepalive", `{"type":"keepalive"}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				state, c, account := chatGroupFixture(t, true)
+				state.lastGroup = true
+				require.True(t, state.BeginHeartbeat())
+				_, _ = c.Writer.WriteString(": ping\n\n")
+				c.Writer.Flush()
+				ctx := c.Request.Context()
+				req, guard := guardGroupFailoverAttempt(c.Request.WithContext(context.WithoutCancel(ctx)))
+				require.NotNil(t, guard)
+				defer guard.close()
+				resp := scriptedStream(req, io.EOF, scriptedChunk{time.Second, ": heartbeat\n\n"}, scriptedChunk{time.Second, "data: " + tc.payload + "\n\n"}, scriptedChunk{11 * time.Minute, "data: [DONE]\n\n"})
+				defer resp.Body.Close()
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+				svc.cfg.Gateway.StreamDataIntervalTimeout = 0
+				var result *OpenAIForwardResult
+				var err error
+				if tc.raw {
+					result, err = svc.streamRawChatCompletions(c, resp, account, "m", "m", "m", nil, nil, time.Now(), 30)
+				} else {
+					result, err = svc.handleChatStreamingResponse(resp, c, account, "m", "m", "m", time.Now(), 30)
+				}
+				require.Equal(t, tc.progress, ctx.Err() == nil)
+				if !tc.progress {
+					require.Error(t, err, "an expired request must not signal success to the scheduler")
+					if result != nil {
+						require.True(t, result.SLAExcluded)
+					}
+				}
+				require.False(t, state.HasAlternative())
+			})
+		})
+	}
+}
+
+// The site's first-output timeouts still run inside the request-wide budget.
+// With group failover active, the normal 30 s (high effort 120 s) limit fires as a
 // firstOutputTimeoutError, both while waiting for headers and after an SSE
 // stream opened without output; it is never a 15 s group cutover, and the
 // extra group attempts add no header-timeout surcharge. Usage observed on the

@@ -80,13 +80,17 @@ func groupFailoverTerminalHTTPError(account *Account, status int, body []byte) b
 
 // HTTP rejections can carry chargeable tokens before either Responses adapter
 // reaches its normal usage parser. Do not discard those on an account retry.
-func groupFailoverHTTPError(c *gin.Context, account *Account, resp *http.Response, body []byte, complete bool) (*openAIMeteredFailure, bool) {
+func (s *OpenAIGatewayService) groupFailoverHTTPError(c *gin.Context, account *Account, resp *http.Response, body []byte, complete bool) (*openAIMeteredFailure, bool) {
 	state := APIKeyGroupFailoverFromContext(c.Request.Context())
 	if !state.Active() {
 		return nil, false
 	}
 	usage, _ := extractOpenAIUsageFromJSONBytes(body)
 	if complete && !mediaStreamHasUsage(&usage) && !chatErrorHasOutput(body) && !groupFailoverTerminalHTTPError(account, resp.StatusCode, body) {
+		if s.groupFailoverAmbiguousRejection(account, resp.StatusCode, body) {
+			state.restrictToGroup()
+			c.Set(groupFailoverAmbiguousRejectionKey, resp)
+		}
 		return nil, false
 	}
 	state.Close()
@@ -104,6 +108,43 @@ func groupFailoverHTTPError(c *gin.Context, account *Account, resp *http.Respons
 	}
 	observer.ObserveOpenAI(body, "")
 	return &openAIMeteredFailure{usage: usage}, true
+}
+
+// groupFailoverAmbiguousRejection reports an upstream 400/403 that no classifier
+// recognizes as a request, policy or account verdict: the upstream may already
+// have processed the request. Under group failover such a rejection keeps the
+// account rotation of its own group, so the ordinary error handlers must not
+// record it as request-scoped (#5479), while no later failure may replay it in
+// another group. Terminal and metered rejections are decided before this.
+func (s *OpenAIGatewayService) groupFailoverAmbiguousRejection(account *Account, status int, body []byte) bool {
+	message := extractUpstreamErrorMessage(body)
+	switch status {
+	case http.StatusBadRequest:
+		// Model, capacity, size and access-state 400s are account-level
+		// evidence; every other 400 may be a request the upstream processed.
+		return !s.shouldFailoverOpenAIUpstreamResponse(account, status, message, body)
+	case http.StatusForbidden:
+		// Only explicit credential, access-state or wallet codes prove that
+		// the account, not the request, was rejected.
+		return !openAIStream403AccountFailure(body, message) && !isOpenAIWallet403(account, status, body)
+	}
+	return false
+}
+
+// groupFailoverAmbiguousRejectionKey carries the very response that
+// groupFailoverHTTPError judged an ambiguous rejection.
+const groupFailoverAmbiguousRejectionKey = "openai_group_failover_ambiguous_rejection"
+
+// groupFailoverAmbiguousRejectionMarked reports whether this very HTTP
+// response was judged an ambiguous rejection while group failover was still
+// eligible. Nothing else skips the request-scoped verdict: not a local error,
+// not a response of another attempt, not the switch-off path.
+func groupFailoverAmbiguousRejectionMarked(c *gin.Context, resp *http.Response) bool {
+	if c == nil || c.Request == nil || resp == nil {
+		return false
+	}
+	marked, _ := c.Get(groupFailoverAmbiguousRejectionKey)
+	return marked == resp && APIKeyGroupFailoverFromContext(c.Request.Context()).Active()
 }
 
 // Codex sends SSE even for stream=false. The terminal failure alone cannot

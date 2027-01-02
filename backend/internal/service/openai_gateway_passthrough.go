@@ -467,7 +467,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				c.Data(resp.StatusCode, "application/json", probeBody)
 				return nil, fmt.Errorf("copilot sidecar rejected request: %d", resp.StatusCode)
 			}
-			if metered, terminal := groupFailoverHTTPError(c, account, resp, probeBody, completeErrorBody); terminal {
+			if metered, terminal := s.groupFailoverHTTPError(c, account, resp, probeBody, completeErrorBody); terminal {
 				failure := s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 				return metered.httpResult(c, resp, body, reqStream, reqModel, upstreamPassthroughModel, "", startTime), failure
 			}
@@ -3181,9 +3181,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				}
 			}
 			metricPayload, metricType := metricEvent.observeLine("data: " + trimmedData)
-			lineStartsClientOutput = forceFlushFailedEvent || openAIStreamDataStartsClientOutput(trimmedData, eventType)
+			lineStartsClientOutput = forceFlushFailedEvent || groupStreamStartsOutput(ctx, trimmedData, eventType)
 			if earlyPluginEvents && !forceFlushFailedEvent {
-				lineStartsClientOutput = len(metricPayload) > 0 && openAIStreamDataStartsClientOutput(string(metricPayload), metricType)
+				lineStartsClientOutput = len(metricPayload) > 0 && groupStreamStartsOutput(ctx, string(metricPayload), metricType)
 			}
 			if lineStartsClientOutput {
 				documentScanner.firstOutputDeadline = time.Time{}

@@ -45,7 +45,9 @@ func activeChatGroupFailover(c *gin.Context, account *Account) *APIKeyGroupFailo
 		return nil
 	}
 	group := APIKeyGroupFailoverFromContext(c.Request.Context())
-	if account == nil || account.Platform != PlatformOpenAI || !group.Active() {
+	// A queue ping commits the writer, not the first semantic chunk. Keep
+	// observing progress until the shared timer is disarmed, without reopening replay.
+	if account == nil || account.Platform != PlatformOpenAI || (!group.Active() && !group.watchingSilence()) {
 		return nil
 	}
 	return group
@@ -70,7 +72,7 @@ func (s *OpenAIGatewayService) chatGroupMeteredError(c *gin.Context, account *Ac
 	if activeChatGroupFailover(c, account) == nil {
 		return nil, nil
 	}
-	metered, terminal := groupFailoverHTTPError(c, account, resp, body, complete)
+	metered, terminal := s.groupFailoverHTTPError(c, account, resp, body, complete)
 	if !terminal {
 		return nil, nil
 	}
@@ -136,16 +138,18 @@ func chatGroupUsageUpdate(group *APIKeyGroupFailover, usage *OpenAIUsage, observ
 	return group == nil || !mediaStreamHasUsage(usage) || mediaStreamHasUsage(observed)
 }
 
-// chatGroupRawChunk records the staged output/usage of a raw Chat chunk and
-// reports whether it is a clean stop finish.
-func chatGroupRawChunk(group *APIKeyGroupFailover, usage *OpenAIUsage, payload string, observe bool) bool {
-	if group == nil {
-		return false
+// A role-only delta can set TTFT or commit headers, but cannot stop the
+// silence clock. Stop inspecting chunks once the reader has seen real work.
+func chatGroupRawProgress(usage *OpenAIUsage, payload string) bool {
+	if mediaStreamHasUsage(usage) || gjson.Get(payload, "usage.total_tokens").Int() > 0 {
+		return true
 	}
-	if observe {
-		group.observeProgress(usage, !gjson.Valid(payload) || chatErrorHasOutput([]byte(payload)))
+	for _, choice := range gjson.Get(payload, "choices").Array() {
+		if chatDeltaHasOutput(choice.Get("delta")) {
+			return true
+		}
 	}
-	return gjson.Valid(payload) && gjson.Get(payload, "choices.0.finish_reason").String() == "stop"
+	return false
 }
 
 // chatGroupMarkJSONCompleted publishes affinity only for a validated Chat
@@ -197,6 +201,11 @@ func (e chatGroupRawStreamEnd) classify(c *gin.Context, settle func(error) (*Ope
 		}
 		out, err := settle(newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated))
 		return out, err, true
+	}
+	// A silent stream ended by the coordinator is not a successful client
+	// disconnect. Do not publish a success sample or an empty usage record.
+	if GroupFailoverSilenceExpired(c.Request.Context()) && !mediaStreamHasUsage(e.usage) {
+		return nil, errGroupFailoverSilence, true
 	}
 	if e.normalizationErr != nil {
 		out, err := settle(newOpenAIUpstreamStreamReadError(e.normalizationErr))
@@ -262,7 +271,7 @@ func (p *chatGroupProgress) observe(payload string) {
 	if p.blocked {
 		return
 	}
-	semantic := !gjson.Valid(payload) || chatErrorHasOutput(data) || (kind != "error" && kind != "response.failed" && openAIStreamDataStartsClientOutput(payload, kind))
+	semantic := !gjson.Valid(payload) || chatErrorHasOutput(data) || (kind != "error" && kind != "response.failed" && groupStreamStartsOutput(p.c.Request.Context(), payload, kind))
 	if semantic || mediaStreamHasUsage(&p.usage) {
 		p.blocked = true
 		p.group.observeProgress(&p.usage, semantic)

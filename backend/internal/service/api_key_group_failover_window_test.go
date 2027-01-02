@@ -16,10 +16,11 @@ import (
 )
 
 // failoverWindowFixture activates a streaming request with an alternative
-// group. Activation records stream:true; no group timer is ever armed.
+// group. The inbound request owns a single silence budget across attempts.
 func failoverWindowFixture(t *testing.T) (*APIKeyGroupFailover, *gin.Context, context.CancelFunc) {
 	t.Helper()
 	state := NewAPIKeyGroupFailover()
+	t.Cleanup(state.Close)
 	id := int64(1)
 	key := &APIKey{ID: 7, UserID: 8, User: &User{ID: 8}, GroupID: &id, GroupIDs: []int64{1, 2}, Group: &Group{ID: 1, Platform: PlatformOpenAI}}
 	require.True(t, state.Activate(key, []byte(`{"model":"fixture","input":"hello","stream":true}`), true))
@@ -29,6 +30,34 @@ func failoverWindowFixture(t *testing.T) (*APIKeyGroupFailover, *gin.Context, co
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(WithAPIKeyGroupFailover(parent, state))
 	return state, c, cancel
+}
+
+// Changing accounts must not turn an ambiguous rejection into permission to
+// send the same request to another group, even if that account then fails.
+func TestGroupFailoverAmbiguousRejectionStaysInGroup(t *testing.T) {
+	for _, status := range []int{400, 403, 502} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			state, c, _ := failoverWindowFixture(t)
+			defer state.Close()
+			ctx := c.Request.Context()
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+			resp := &http.Response{StatusCode: status}
+			state.beginUpstreamAttempt()
+			state.observeUpstreamResult(ctx, resp, nil)
+			_, terminal := (&OpenAIGatewayService{}).groupFailoverHTTPError(c, account, resp, []byte(`{"error":{"message":"rejected"}}`), true)
+			require.False(t, terminal)
+			require.True(t, state.CanRetryForward(), "try another eligible account first")
+			require.Equal(t, status == 502, state.SuppressHeartbeat(), "a group-only retry need not hold back pings for another group")
+			if status != 502 {
+				require.False(t, state.ForwardFailure(ctx), "no second group on the original rejection")
+				state.beginUpstreamAttempt()
+				state.observeUpstreamResult(ctx, &http.Response{StatusCode: 502}, nil)
+				require.False(t, state.CapacityMiss(ctx))
+			}
+			require.Equal(t, status == 502, state.ForwardFailure(ctx))
+			require.Equal(t, status == 502, state.Next(ctx) != nil)
+		})
+	}
 }
 
 // A fresh handler must not grant the logical request another batch of site
@@ -106,10 +135,8 @@ func TestGroupFailoverPythonSDKHeaders(t *testing.T) {
 	}
 }
 
-// Parent cancellation is the only way the guard ends an attempt. It reaches
-// the upstream and the Gin attempt context stays usable. There is no group
-// timer, so the cause is the client's own cancellation and never a timeout.
-// A parent that already left forbids submission.
+// Client cancellation must reach the upstream without being misreported as a
+// silence timeout. A parent that already left forbids submission.
 func TestGroupFailoverParentCancelReachesAttempt(t *testing.T) {
 	for _, pre := range []string{"running", "canceled"} {
 		t.Run(pre, func(t *testing.T) {
@@ -168,7 +195,12 @@ func TestGroupFailoverCommitAndLastGroupKeepNormalHeartbeat(t *testing.T) {
 			require.False(t, state.SuppressHeartbeat(), "the original heartbeat path resumes")
 			req := httptest.NewRequest(http.MethodPost, "https://example.test/v1/responses", nil).WithContext(c.Request.Context())
 			_, guard := guardGroupFailoverAttempt(req)
-			require.Nil(t, guard, "without an alternative the attempt is not guarded")
+			defer guard.close()
+			if terminal == "policy" {
+				require.Nil(t, guard, "ineligible requests keep the original path")
+			} else {
+				require.NotNil(t, guard, "headers and heartbeats are not semantic progress")
+			}
 			require.NoError(t, req.Context().Err())
 		})
 	}
